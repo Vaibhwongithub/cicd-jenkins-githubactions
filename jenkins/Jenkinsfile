@@ -1,0 +1,225 @@
+// =============================================================================
+// Jenkinsfile — Declarative Pipeline
+// Project: cicd-demo-app
+// This pipeline: lint → test → build Docker → push to registry → deploy
+// =============================================================================
+
+pipeline {
+
+    // Run on any available agent (or specify: agent { label 'linux' })
+    agent any
+
+    // ── Environment variables available to all stages ──────────────
+    environment {
+        APP_NAME     = 'cicd-demo-app'
+        DOCKER_REPO  = 'your-dockerhub-username/cicd-demo-app'
+        IMAGE_TAG    = "${env.GIT_COMMIT?.take(7) ?: 'latest'}"
+        REGISTRY_URL = 'https://index.docker.io/v1/'
+    }
+
+    // ── Pipeline options ───────────────────────────────────────────
+    options {
+        timeout(time: 30, unit: 'MINUTES')   // Kill hung builds
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()            // One build at a time
+        timestamps()                          // Add timestamps to logs
+    }
+
+    // ── Trigger automatically on SCM change ────────────────────────
+    triggers {
+        pollSCM('H/5 * * * *')   // Poll every 5 min (or use webhooks)
+    }
+
+    // ── Parameters (can be passed from UI or API) ──────────────────
+    parameters {
+        choice(
+            name: 'DEPLOY_ENV',
+            choices: ['staging', 'production'],
+            description: 'Target deployment environment'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip tests (emergency deploys only)'
+        )
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // STAGES
+    // ══════════════════════════════════════════════════════════════
+    stages {
+
+        // ── Stage 1: Checkout ──────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                echo "Branch: ${env.BRANCH_NAME}"
+                echo "Commit: ${env.GIT_COMMIT}"
+                echo "Build:  #${env.BUILD_NUMBER}"
+                checkout scm
+            }
+        }
+
+        // ── Stage 2: Lint ──────────────────────────────────────────
+        stage('Lint') {
+            steps {
+                dir('app') {
+                    sh '''
+                        python3 -m pip install flake8 --quiet
+                        echo "Running flake8 linter..."
+                        flake8 app.py --max-line-length=100
+                        echo "Lint passed!"
+                    '''
+                }
+            }
+        }
+
+        // ── Stage 3: Test ──────────────────────────────────────────
+        stage('Test') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            steps {
+                dir('app') {
+                    sh '''
+                        python3 -m pip install -r requirements.txt --quiet
+                        echo "Running pytest..."
+                        pytest tests/ -v \
+                            --junitxml=test-results.xml \
+                            --cov=. \
+                            --cov-report=xml:coverage.xml \
+                            --cov-report=term
+                    '''
+                }
+            }
+            post {
+                always {
+                    // Publish test results to Jenkins UI
+                    junit 'app/test-results.xml'
+                    // Publish coverage to Jenkins UI (needs Coverage plugin)
+                    publishHTML([
+                        allowMissing: false,
+                        reportDir: 'app',
+                        reportFiles: 'coverage.xml',
+                        reportName: 'Coverage Report'
+                    ])
+                }
+            }
+        }
+
+        // ── Stage 4: Build Docker Image ────────────────────────────
+        stage('Build Docker Image') {
+            steps {
+                dir('app') {
+                    sh """
+                        echo "Building Docker image..."
+                        docker build \
+                            --tag ${DOCKER_REPO}:${IMAGE_TAG} \
+                            --tag ${DOCKER_REPO}:latest \
+                            --build-arg APP_VERSION=${IMAGE_TAG} \
+                            --label git-commit=${env.GIT_COMMIT} \
+                            --label build-date=\$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+                            .
+                        echo "Image built: ${DOCKER_REPO}:${IMAGE_TAG}"
+                    """
+                }
+            }
+        }
+
+        // ── Stage 5: Security Scan ─────────────────────────────────
+        stage('Security Scan') {
+            steps {
+                sh """
+                    echo "Scanning image for vulnerabilities..."
+                    docker run --rm \
+                        -v /var/run/docker.sock:/var/run/docker.sock \
+                        aquasec/trivy:latest image \
+                        --severity HIGH,CRITICAL \
+                        --exit-code 0 \
+                        ${DOCKER_REPO}:${IMAGE_TAG}
+                """
+            }
+        }
+
+        // ── Stage 6: Push to Registry ─────────────────────────────
+        stage('Push to Registry') {
+            when {
+                branch 'main'   // Only push from main branch
+            }
+            steps {
+                // 'dockerhub-credentials' is a Jenkins Credential ID
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-credentials',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_PASS'
+                )]) {
+                    sh """
+                        echo "\$DOCKER_PASS" | docker login -u "\$DOCKER_USER" --password-stdin
+                        docker push ${DOCKER_REPO}:${IMAGE_TAG}
+                        docker push ${DOCKER_REPO}:latest
+                        docker logout
+                    """
+                }
+            }
+        }
+
+        // ── Stage 7: Deploy ────────────────────────────────────────
+        stage('Deploy to Staging') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression { params.DEPLOY_ENV == 'staging' }
+                }
+            }
+            steps {
+                echo "Deploying ${DOCKER_REPO}:${IMAGE_TAG} to staging..."
+                sh """
+                    # In real project this would be:
+                    # kubectl set image deployment/app app=${DOCKER_REPO}:${IMAGE_TAG} -n staging
+                    echo "kubectl set image deployment/app app=${DOCKER_REPO}:${IMAGE_TAG} -n staging"
+                    echo "Staging deploy complete!"
+                """
+            }
+        }
+
+        stage('Deploy to Production') {
+            when {
+                allOf {
+                    branch 'main'
+                    expression { params.DEPLOY_ENV == 'production' }
+                }
+            }
+            // Requires a human to click "Proceed" in Jenkins UI
+            input {
+                message "Deploy to PRODUCTION?"
+                ok "Yes, deploy now"
+                submitter "admin,team-lead"
+            }
+            steps {
+                echo "Deploying ${DOCKER_REPO}:${IMAGE_TAG} to production..."
+                sh """
+                    echo "kubectl set image deployment/app app=${DOCKER_REPO}:${IMAGE_TAG} -n production"
+                    echo "Production deploy complete!"
+                """
+            }
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // POST — runs after all stages regardless of result
+    // ══════════════════════════════════════════════════════════════
+    post {
+        success {
+            echo "Pipeline SUCCEEDED! Build #${env.BUILD_NUMBER}"
+            // slackSend(channel: '#deployments', message: "Build passed: ${env.JOB_NAME} #${env.BUILD_NUMBER}")
+        }
+        failure {
+            echo "Pipeline FAILED! Build #${env.BUILD_NUMBER}"
+            // emailext(to: 'team@company.com', subject: "FAILED: ${env.JOB_NAME}", body: "Check: ${env.BUILD_URL}")
+        }
+        always {
+            // Clean up Docker images to save disk space
+            sh "docker rmi ${DOCKER_REPO}:${IMAGE_TAG} || true"
+            cleanWs()   // Clean workspace after build
+        }
+    }
+}
